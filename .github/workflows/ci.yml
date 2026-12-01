@@ -27,6 +27,9 @@ jobs:
       image: nvidia/cuda:12.2.2-devel-ubuntu22.04
     steps:
       - name: Install build tools
+        # Container jobs default to `sh` (dash), not bash. This step uses bash
+        # arrays and `pipefail`, so select bash explicitly.
+        shell: bash
         run: |
           # Ubuntu's archive hosts (archive.ubuntu.com, security.ubuntu.com,
           # azure.archive.ubuntu.com) have had DNS and connectivity outages on
@@ -102,6 +105,9 @@ jobs:
       image: nvidia/cuda:12.2.2-devel-ubuntu22.04
     steps:
       - name: Install build tools
+        # Container jobs default to `sh` (dash), not bash. This step uses bash
+        # arrays and `pipefail`, so select bash explicitly.
+        shell: bash
         run: |
           # See the compile-check job: retry apt across independent Ubuntu
           # mirrors so a Canonical mirror/DNS outage does not fail the build
