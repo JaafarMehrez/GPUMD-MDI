@@ -28,8 +28,46 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends git make g++ ca-certificates
+          # Ubuntu's archive hosts (archive.ubuntu.com, security.ubuntu.com,
+          # azure.archive.ubuntu.com) have had DNS and connectivity outages on
+          # GitHub-hosted runners, making apt exit with code 100 before any
+          # source is compiled. Try several independent mirrors and force IPv4
+          # (the runners have no IPv6 route, which can leave apt waiting on
+          # unreachable hosts). Use HTTPS and disable apt's internal retries
+          # (CVE-2026-109518) while rotating mirrors ourselves.
+          set -euo pipefail
+          APT_OPTS=(-o Acquire::ForceIPv4=true -o Acquire::Retries=0
+                    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+
+          # The CUDA toolkit is already installed in this image. Drop the NVIDIA
+          # apt source so apt-get update does not depend on that repository too.
+          rm -f /etc/apt/sources.list.d/cuda*
+
+          set_mirror() {
+            local mirror="$1" f
+            for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+              [ -f "$f" ] || continue
+              sed -i -E \
+                "s#https?://(azure\.)?archive\.ubuntu\.com/ubuntu#${mirror}#g; \
+                 s#https?://security\.ubuntu\.com/ubuntu#${mirror}#g" "$f"
+            done
+          }
+
+          for mirror in \
+            https://azure.archive.ubuntu.com/ubuntu \
+            https://archive.ubuntu.com/ubuntu \
+            https://mirrors.edge.kernel.org/ubuntu; do
+            echo "==> Trying Ubuntu mirror: $mirror"
+            set_mirror "$mirror"
+            if apt-get "${APT_OPTS[@]}" update &&
+               apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
+                 git make g++ ca-certificates; then
+              exit 0
+            fi
+            echo "::warning::apt failed against $mirror; trying the next mirror"
+          done
+          echo "::error::No working Ubuntu package mirror found"
+          exit 1
 
       - name: Clone GPUMD master
         run: git clone --depth 1 https://github.com/brucefan1983/GPUMD.git $HOME/GPUMD
@@ -65,8 +103,42 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends git make g++ cmake ca-certificates
+          # See the compile-check job: retry apt across independent Ubuntu
+          # mirrors so a Canonical mirror/DNS outage does not fail the build
+          # before it starts.
+          set -euo pipefail
+          APT_OPTS=(-o Acquire::ForceIPv4=true -o Acquire::Retries=0
+                    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+
+          # The CUDA toolkit is already installed in this image. Drop the NVIDIA
+          # apt source so apt-get update does not depend on that repository too.
+          rm -f /etc/apt/sources.list.d/cuda*
+
+          set_mirror() {
+            local mirror="$1" f
+            for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+              [ -f "$f" ] || continue
+              sed -i -E \
+                "s#https?://(azure\.)?archive\.ubuntu\.com/ubuntu#${mirror}#g; \
+                 s#https?://security\.ubuntu\.com/ubuntu#${mirror}#g" "$f"
+            done
+          }
+
+          for mirror in \
+            https://azure.archive.ubuntu.com/ubuntu \
+            https://archive.ubuntu.com/ubuntu \
+            https://mirrors.edge.kernel.org/ubuntu; do
+            echo "==> Trying Ubuntu mirror: $mirror"
+            set_mirror "$mirror"
+            if apt-get "${APT_OPTS[@]}" update &&
+               apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
+                 git make g++ cmake ca-certificates; then
+              exit 0
+            fi
+            echo "::warning::apt failed against $mirror; trying the next mirror"
+          done
+          echo "::error::No working Ubuntu package mirror found"
+          exit 1
 
       - name: Clone GPUMD master
         run: git clone --depth 1 https://github.com/brucefan1983/GPUMD.git $HOME/GPUMD
