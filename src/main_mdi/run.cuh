@@ -33,7 +33,8 @@ class RunInput;
 class Run
 {
 public:
-  Run(const RunInput& run_input, bool skip_run_commands = false);
+  Run(const RunInput& run_input);
+  Run(const RunInput& run_input, bool skip_run_commands);
 
   // MDI interface helpers
   int mdi_get_natoms();

@@ -125,6 +125,8 @@ static bool parse_initial_replicate(const RunInput& run_input, int replicate_siz
   return false;
 }
 
+Run::Run(const RunInput& run_input) : Run(run_input, false) {}
+
 Run::Run(const RunInput& run_input, bool skip_run_commands)
 {
   skip_run_commands_ = skip_run_commands;
