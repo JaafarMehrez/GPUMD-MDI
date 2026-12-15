@@ -2,19 +2,22 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 Run simulation according to the inputs in the run.in file.
+
+Major contributors:
+  Zheyong Fan: Initial implementation.
 ------------------------------------------------------------------------------*/
 
 #include "cohesive.cuh"
@@ -26,16 +29,18 @@ Run simulation according to the inputs in the run.in file.
 #include "model/box.cuh"
 #include "model/read_xyz.cuh"
 #include "phonon/hessian.cuh"
+#include "phonon/nep_hessian_command.cuh"
 #include "replicate.cuh"
 #include "run.cuh"
 #include "utilities/error.cuh"
-#include "utilities/nep_io/compact_nep.cuh"
 #include "utilities/gpu_macro.cuh"
+#include "utilities/nep_io/compact_nep.cuh"
 #include "utilities/read_file.cuh"
 #include "utilities/run_input.cuh"
 #include "velocity.cuh"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 static __global__ void gpu_find_largest_v2(
   int N, int number_of_rounds, double* g_vx, double* g_vy, double* g_vz, double* g_v2_max)
@@ -105,8 +110,7 @@ static void calculate_time_step(
   }
 }
 
-static bool parse_initial_replicate(
-  const RunInput& run_input, int replicate_size[3])
+static bool parse_initial_replicate(const RunInput& run_input, int replicate_size[3])
 {
   for (const auto& line : run_input.lines()) {
     if (line.tokens.empty()) {
@@ -132,33 +136,26 @@ Run::Run(const RunInput& run_input, bool skip_run_commands)
 
   has_replicate_ = parse_initial_replicate(run_input, replicate_size_);
 
-  initialize_position(
-    run_input,
-    has_velocity_in_xyz,
-    number_of_types,
-    box,
-    group,
-    atom);
+  initialize_position(run_input, has_velocity_in_xyz_, box_, group_, atom_);
   first_potential_filename_ = get_first_potential_filename(run_input);
 
   if (has_replicate_) {
-    Replicate(replicate_size_, box, atom, group);
+    Replicate(replicate_size_, box_, atom_, group_);
   }
 
-  if (atom.number_of_atoms < 2) {
+  if (atom_.number_of_atoms < 2) {
     PRINT_INPUT_ERROR("Number of atoms should >= 2.");
   }
 
-  velocity.initialize_cpu(
-    has_velocity_in_xyz, 300, atom, false, 123);
+  velocity_.initialize_cpu(has_velocity_in_xyz_, 300, atom_, false, 123);
 
-  if (has_velocity_in_xyz) {
+  if (has_velocity_in_xyz_) {
     printf("Initialized velocities with data in model.xyz.\n");
   } else {
     printf("Initialized velocities with default T = 300 K.\n");
   }
 
-  allocate_memory_gpu(group, atom, thermo);
+  allocate_memory_gpu(group_, atom_, thermo_);
 
   print_line_1();
   printf("Finished initializing positions and related parameters.\n");
@@ -182,8 +179,7 @@ void Run::execute_run_in(const RunInput& run_input)
       if (tokens.size() >= 2 && tokens[0] == "potential") {
         tokens[1] = get_compact_nep_filename(tokens[1]);
       }
-      if (has_replicate_ && first_effective_command &&
-          tokens[0] == "replicate") {
+      if (has_replicate_ && first_effective_command && tokens[0] == "replicate") {
         first_effective_command = false;
         continue;
       }
@@ -192,9 +188,10 @@ void Run::execute_run_in(const RunInput& run_input)
     }
   }
 
+  force_.check_potential_mode();
   // In MDI mode the integrator/ensemble is intentionally kept alive so that the
   // MDI command loop can drive single steps (see mdi_initialize_for_mdi()).
-  if (!skip_run_commands_ && integrate.has_ensemble()) {
+  if (!skip_run_commands_ && integrate_.has_ensemble()) {
     PRINT_INPUT_ERROR("The last ensemble is not followed by a run.");
   }
 
@@ -202,79 +199,74 @@ void Run::execute_run_in(const RunInput& run_input)
   printf("Finished executing the commands in run.in.\n");
   fflush(stdout);
   print_line_2();
-
 }
 
 void Run::compute_force()
 {
-  if (is_pimd(integrate.get_type())) {
-    for (int k = 0; k < integrate.get_number_of_beads(); ++k) {
-      force.compute(
-        box,
-        atom.position_beads[k],
-        atom.type,
-        group,
-        atom.potential_beads[k],
-        atom.force_beads[k],
-        atom.virial_beads[k],
-        atom.velocity_beads[k],
-        atom.mass);
+  if (is_pimd(integrate_.get_type())) {
+    for (int k = 0; k < integrate_.get_number_of_beads(); ++k) {
+      force_.compute(
+        atom_.number_of_atoms,
+        box_,
+        atom_.position_beads[k],
+        atom_.type,
+        group_,
+        atom_.potential_beads[k],
+        atom_.force_beads[k],
+        atom_.virial_beads[k]);
     }
   } else {
-    force.compute(box, atom, group);
+    force_.compute(box_, atom_, group_);
   }
 }
 
 void Run::perform_a_run(const int number_of_steps)
 {
-  integrate.initialize(time_step, atom, box, group);
-  measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
+  const bool adaptive_time_step = max_distance_per_step_ > 0.0;
+  const auto type = integrate_.get_type();
+  if (
+    adaptive_time_step && (type == EnsembleType::MTTK || type == EnsembleType::NPT_QTB ||
+                           type == EnsembleType::NPHUG || type == EnsembleType::MSST)) {
+    PRINT_INPUT_ERROR("Adaptive time stepping is not supported by MTTK, NPT-QTB, NPHug, or MSST.");
+  }
+  integrate_.initialize(time_step_, atom_, box_, group_);
+  measure_.pre_run(
+    number_of_steps, time_step_, adaptive_time_step, integrate_, group_, atom_, box_, force_);
 
   // setup force for the first integrate step
   compute_force();
-  atom.update_unwrapped_position(box);
-  measure.setup_force(time_step, integrate, group, atom, box, force);
+  atom_.update_unwrapped_position(box_);
+  measure_.setup_force(time_step_, integrate_, group_, atom_, box_, force_);
 
-  double initial_time_step = time_step;
+  double initial_time_step = time_step_;
 
   const auto time_begin = std::chrono::high_resolution_clock::now();
 
   for (int step = 0; step < number_of_steps; ++step) {
 
-    velocity.correct_velocity(step, group, atom);
+    velocity_.correct_velocity(step, group_, atom_);
 
     calculate_time_step(
-      max_distance_per_step, atom.velocity_per_atom, initial_time_step, time_step);
-    global_time += time_step;
+      max_distance_per_step_, atom_.velocity_per_atom, initial_time_step, time_step_);
+    global_time_ += time_step_;
 
-    integrate.compute1(time_step, step, number_of_steps, group, box, atom, thermo);
+    integrate_.compute1(time_step_, step, number_of_steps, group_, box_, atom_, thermo_);
 
-    measure.post_integrate1(step, time_step, integrate, group, atom, box, force);
+    measure_.post_integrate1(step, time_step_, integrate_, group_, atom_, box_, force_);
 
-    force.advance_temperature();
+    force_.advance_temperature();
 
-    measure.pre_force(step, time_step, integrate, group, atom, box, force);
+    measure_.pre_force(number_of_steps, step, time_step_, integrate_, group_, atom_, box_, force_);
     compute_force();
 
-    atom.update_unwrapped_position(box);
-    measure.post_force(step, time_step, integrate, group, atom, box, force);
+    atom_.update_unwrapped_position(box_);
+    measure_.post_force(step, time_step_, integrate_, group_, atom_, box_, force_);
 
-    integrate.compute2(time_step, step, number_of_steps, group, box, atom, thermo, force);
-    atom.update_unwrapped_position(box);
+    integrate_.compute2(time_step_, step, number_of_steps, group_, box_, atom_, thermo_, force_);
+    atom_.update_unwrapped_position(box_);
 
-    measure.end_of_step(
-      number_of_steps,
-      step,
-      integrate.get_fixed_group(),
-      integrate.get_move_group(),
-      global_time,
-      integrate.get_temperature2(),
-      integrate,
-      box,
-      group,
-      thermo,
-      atom,
-      force);
+    measure_.end_of_step(
+      number_of_steps, step, global_time_, integrate_, group_, atom_, box_, thermo_, force_);
 
     int base = (10 <= number_of_steps) ? (number_of_steps / 10) : 1;
     if (0 == (step + 1) % base) {
@@ -288,203 +280,18 @@ void Run::perform_a_run(const int number_of_steps)
   const std::chrono::duration<double> time_used = time_finish - time_begin;
 
   printf("Time used for this run = %g second.\n", time_used.count());
-  double run_speed = atom.number_of_atoms * (number_of_steps * 1.0 / time_used.count());
+  double run_speed = atom_.number_of_atoms * (number_of_steps * 1.0 / time_used.count());
   printf("Speed of this run = %g atom*step/second.\n", run_speed);
   print_line_2();
 
-  measure.post_run(
-    atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
+  measure_.post_run(number_of_steps, time_step_, integrate_, atom_, box_);
 
-  integrate.finalize(atom, box);
-  velocity.finalize();
-  force.finalize();
-  max_distance_per_step = 0.0;
+  integrate_.finalize(atom_, box_);
+  velocity_.finalize();
+  max_distance_per_step_ = 0.0;
 }
 
-// -----------------------------------------------------------------------------
-// MDI helper implementations
-// -----------------------------------------------------------------------------
-
-int Run::mdi_get_natoms() { return atom.number_of_atoms; }
-
-void Run::mdi_get_positions(std::vector<double>& out_positions)
-{
-  const int N = atom.number_of_atoms;
-  out_positions.resize(N * 3);
-  atom.position_per_atom.copy_to_host(out_positions.data());
-}
-
-void Run::mdi_set_positions(const double* positions)
-{
-  const int N = atom.number_of_atoms;
-  atom.position_per_atom.copy_from_host(positions, (size_t)(N * 3));
-  atom.update_unwrapped_position(box);
-}
-
-void Run::mdi_compute_forces()
-{
-  compute_force();
-}
-
-void Run::mdi_get_forces(std::vector<double>& out_forces)
-{
-  const int N = atom.number_of_atoms;
-  out_forces.resize(N * 3);
-  atom.force_per_atom.copy_to_host(out_forces.data());
-}
-
-void Run::mdi_get_potential(std::vector<double>& out_potential)
-{
-  const int N = atom.number_of_atoms;
-  out_potential.resize(N);
-  atom.potential_per_atom.copy_to_host(out_potential.data());
-}
-
-void Run::mdi_set_forces(const double* forces)
-{
-  // Set external forces from a QM code (e.g. VASP) into GPUMD.
-  const int N = atom.number_of_atoms;
-  atom.force_per_atom.copy_from_host(forces, (size_t)(N * 3));
-  // mark that external forces should be used for the next integrate step
-  external_forces_pending = true;
-  printf("[MDI] Forces set from external QM calculation (external_forces_pending=1)\n");
-}
-
-void Run::mdi_set_energy(double energy)
-{
-  external_total_energy = energy;
-  external_energy_pending = true;
-}
-
-void Run::mdi_set_stress(const double* stress_3x3)
-{
-  for (int i = 0; i < 9; ++i) {
-    external_stress[i] = stress_3x3[i];
-  }
-  external_stress_pending = true;
-}
-
-void Run::mdi_initialize_for_mdi()
-{
-  // Prepare the integrator/measure actions for single-step operation. This
-  // mirrors the setup done at the beginning of perform_a_run().
-  const int requested_steps = (mdi_number_of_steps_ > 0) ? mdi_number_of_steps_ : 1;
-  integrate.initialize(time_step, atom, box, group);
-  measure.pre_run(requested_steps, time_step, integrate, group, atom, box, force);
-  compute_force();
-  atom.update_unwrapped_position(box);
-  measure.setup_force(time_step, integrate, group, atom, box, force);
-  mdi_step_counter = 0;
-  mdi_initial_time_step_ = time_step;
-}
-
-void Run::mdi_finalize_for_mdi()
-{
-  // Mirror the teardown done at the end of perform_a_run().
-  const int requested_steps = (mdi_number_of_steps_ > 0) ? mdi_number_of_steps_ : 1;
-  measure.post_run(atom, box, integrate, requested_steps, time_step, integrate.get_temperature2());
-  integrate.finalize(atom, box);
-  velocity.finalize();
-  force.finalize();
-}
-
-void Run::mdi_step_one()
-{
-  // Perform a single integration step similar to one iteration of
-  // perform_a_run(), so that dump_* / compute_* keywords keep working in MDI
-  // mode. When forces were supplied by the driver (mdi_set_forces), the
-  // internal potential is skipped for that step.
-  //
-  // The MDI driver controls how many steps are taken, so we advance the step
-  // counter monotonically (proper thermostat-chain indexing and a one-time
-  // first-step initialization) and keep the temperature-ramp denominator at
-  // the requested run length; once the driver goes past it, the denominator
-  // tracks the step so the ratio saturates at 1 instead of growing unbounded.
-  const int requested_steps = (mdi_number_of_steps_ > 0) ? mdi_number_of_steps_ : 1;
-  const int ramp_steps =
-    (mdi_step_counter < requested_steps) ? requested_steps : mdi_step_counter + 1;
-
-  velocity.correct_velocity(mdi_step_counter, group, atom);
-
-  calculate_time_step(
-    max_distance_per_step, atom.velocity_per_atom, mdi_initial_time_step_, time_step);
-  global_time += time_step;
-
-  integrate.compute1(time_step, mdi_step_counter, ramp_steps, group, box, atom, thermo);
-  measure.post_integrate1(mdi_step_counter, time_step, integrate, group, atom, box, force);
-
-  force.advance_temperature();
-
-  measure.pre_force(mdi_step_counter, time_step, integrate, group, atom, box, force);
-  if (!external_forces_pending) {
-    compute_force();
-  } else {
-    printf("[MDI] Using external forces for integration\n");
-  }
-
-  // Apply optional external energy/stress so GPUMD thermo/dump outputs remain consistent.
-  if (external_energy_pending) {
-    const int N = atom.number_of_atoms;
-    std::vector<double> potential_per_atom(N, external_total_energy / std::max(1, N));
-    atom.potential_per_atom.copy_from_host(potential_per_atom.data(), N);
-    external_energy_pending = false;
-  }
-  if (external_stress_pending) {
-    const int N = atom.number_of_atoms;
-    std::vector<double> virial_per_atom(N * 9, 0.0);
-    const double volume = box.get_volume();
-    const double per_atom = 1.0 / std::max(1, N);
-    // GPUMD uses virial convention with stress = -virial / V.
-    const double W_xx = -external_stress[0] * volume * per_atom;
-    const double W_yy = -external_stress[4] * volume * per_atom;
-    const double W_zz = -external_stress[8] * volume * per_atom;
-    const double W_xy = -external_stress[1] * volume * per_atom;
-    const double W_xz = -external_stress[2] * volume * per_atom;
-    const double W_yz = -external_stress[5] * volume * per_atom;
-    for (int i = 0; i < N; ++i) {
-      virial_per_atom[i] = W_xx;
-      virial_per_atom[N + i] = W_yy;
-      virial_per_atom[2 * N + i] = W_zz;
-      virial_per_atom[3 * N + i] = W_xy;
-      virial_per_atom[4 * N + i] = W_xz;
-      virial_per_atom[5 * N + i] = W_yz;
-      // keep full tensor symmetric for dump formats that use 9 components
-      virial_per_atom[6 * N + i] = W_xy;
-      virial_per_atom[7 * N + i] = W_xz;
-      virial_per_atom[8 * N + i] = W_yz;
-    }
-    atom.virial_per_atom.copy_from_host(virial_per_atom.data(), N * 9);
-    external_stress_pending = false;
-  }
-
-  atom.update_unwrapped_position(box);
-  measure.post_force(mdi_step_counter, time_step, integrate, group, atom, box, force);
-
-  integrate.compute2(time_step, mdi_step_counter, ramp_steps, group, box, atom, thermo, force);
-  atom.update_unwrapped_position(box);
-
-  // Keep measure behavior consistent with normal runs (important for dump_* outputs).
-  measure.end_of_step(
-    requested_steps,
-    mdi_step_counter,
-    integrate.get_fixed_group(),
-    integrate.get_move_group(),
-    global_time,
-    integrate.get_temperature2(),
-    integrate,
-    box,
-    group,
-    thermo,
-    atom,
-    force);
-
-  mdi_step_counter++;
-  // clear external forces flag after integration
-  external_forces_pending = false;
-}
-
-void Run::parse_one_keyword(
-  const std::vector<std::string>& tokens, const RunInput& run_input)
+void Run::parse_one_keyword(const std::vector<std::string>& tokens, const RunInput& run_input)
 {
   if (tokens[0] == "replicate") {
     PRINT_INPUT_ERROR("replicate must be the first effective command.");
@@ -496,71 +303,78 @@ void Run::parse_one_keyword(
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");
 
 #ifdef GPUMD_WPE_ENABLED
-  force.wpe_process_command(tokens, atom.number_of_atoms);
+  force_.wpe_process_command(tokens, atom_.number_of_atoms);
 #endif
 
   if (tokens[0] == "potential") {
-    force.parse_potential(tokens, box, atom, run_input);
+    force_.parse_potential(tokens, box_, atom_, run_input);
+  } else if (tokens[0] == "potential_mode") {
+    force_.parse_potential_mode(tokens);
   } else if (tokens[0] == "minimize") {
+    force_.check_potential_mode();
     Minimize minimize;
     minimize.parse_minimize(
       tokens,
-      integrate.get_fixed_group(),
-      integrate.get_fixed_grouping_method(),
-      force,
-      box,
-      atom,
-      group);
+      integrate_.get_fixed_group(),
+      integrate_.get_fixed_grouping_method(),
+      force_,
+      box_,
+      atom_,
+      group_);
   } else if (tokens[0] == "compute_phonon") {
+    force_.check_potential_mode();
     Hessian hessian;
     hessian.parse(tokens);
     if (!has_replicate_) {
       PRINT_INPUT_ERROR("replicate keyword not found in run.in file.");
     }
-    hessian.compute(force, box, atom, group, replicate_size_);
+    hessian.compute(force_, box_, atom_, group_, replicate_size_);
+  } else if (tokens[0] == "compute_hessian") {
+    force_.check_potential_mode();
+    NEP_Hessian_Command hessian;
+    hessian.parse(tokens);
+    hessian.compute(force_, box_, atom_, first_potential_filename_, run_input);
   } else if (tokens[0] == "compute_cohesive") {
+    force_.check_potential_mode();
     Cohesive cohesive;
     cohesive.parse(tokens, 0);
-    cohesive.compute(box, atom, group, force);
+    cohesive.compute(box_, atom_, group_, force_);
   } else if (tokens[0] == "compute_elastic") {
+    force_.check_potential_mode();
     Cohesive cohesive;
     cohesive.parse(tokens, 1);
-    cohesive.compute(box, atom, group, force);
+    cohesive.compute(box_, atom_, group_, force_);
   } else if (tokens[0] == "change_box") {
     parse_change_box(tokens);
   } else if (tokens[0] == "velocity") {
     parse_velocity(tokens);
+  } else if (tokens[0] == "velocity_ramp") {
+    parse_velocity_ramp(tokens);
   } else if (tokens[0] == "ensemble") {
-    integrate.parse_ensemble(tokens, atom, box, group, force);
+    integrate_.parse_ensemble(tokens, atom_, box_, group_, force_, run_input);
   } else if (tokens[0] == "time_step") {
     parse_time_step(tokens);
   } else if (tokens[0] == "correct_velocity") {
-    parse_correct_velocity(tokens, group);
+    parse_correct_velocity(tokens, group_);
   } else if (tokens[0] == "fix") {
-    integrate.parse_fix(tokens, group);
+    integrate_.parse_fix(tokens, group_);
   } else if (tokens[0] == "move") {
-    integrate.parse_move(tokens, group);
+    integrate_.parse_move(tokens, group_);
   } else if (tokens[0] == "kspace") {
-    if (has_seen_kspace_command) {
+    if (has_seen_kspace_command_) {
       PRINT_INPUT_ERROR("kspace can only appear once.");
     }
-    has_seen_kspace_command = true;
+    has_seen_kspace_command_ = true;
   } else if (tokens[0] == "dftd3") {
-    if (has_seen_dftd3_command) {
+    if (has_seen_dftd3_command_) {
       PRINT_INPUT_ERROR("dftd3 can only appear once.");
     }
-    has_seen_dftd3_command = true;
+    has_seen_dftd3_command_ = true;
   } else if (tokens[0] == "run") {
+    force_.check_potential_mode();
     parse_run(tokens);
-  } else if (!measure.parse_action(
-               tokens,
-               number_of_types,
-               integrate,
-               group,
-               atom,
-               box,
-               force,
-               first_potential_filename_)) {
+  } else if (!measure_.parse_action(
+               tokens, integrate_, group_, atom_, box_, first_potential_filename_, run_input)) {
     PRINT_KEYWORD_ERROR(tokens[0].c_str());
   }
 }
@@ -592,16 +406,80 @@ void Run::parse_velocity(const std::vector<std::string>& tokens)
     }
   }
 
-  velocity.initialize_cpu(
-    has_velocity_in_xyz,
-    initial_temperature,
-    atom,
-    use_seed,
-    seed);
-  atom.velocity_per_atom.copy_from_host(atom.cpu_velocity_per_atom.data());
-  if (!has_velocity_in_xyz) {
+  velocity_.initialize_cpu(has_velocity_in_xyz_, initial_temperature, atom_, use_seed, seed);
+  atom_.velocity_per_atom.copy_from_host(atom_.cpu_velocity_per_atom.data());
+  if (!has_velocity_in_xyz_) {
     printf("Initialized velocities with input T = %g K.\n", initial_temperature);
   }
+}
+
+void Run::parse_velocity_ramp(const std::vector<std::string>& tokens)
+{
+  const int num_param = tokens.size();
+  if (num_param != 7 && num_param != 10) {
+    PRINT_INPUT_ERROR("velocity_ramp should have 6 or 9 parameters.");
+  }
+
+  const int vdim = tokens[1] == "vx" ? 0 : tokens[1] == "vy" ? 1 : tokens[1] == "vz" ? 2 : -1;
+  if (vdim < 0) {
+    PRINT_INPUT_ERROR("velocity_ramp velocity component should be vx, vy, or vz.");
+  }
+  const int dim = tokens[4] == "x" ? 0 : tokens[4] == "y" ? 1 : tokens[4] == "z" ? 2 : -1;
+  if (dim < 0) {
+    PRINT_INPUT_ERROR("velocity_ramp coordinate direction should be x, y, or z.");
+  }
+
+  double vlo, vhi, clo, chi;
+  if (
+    !is_valid_real(tokens[2], &vlo) || !is_valid_real(tokens[3], &vhi) ||
+    !std::isfinite(vlo * TIME_UNIT_CONVERSION) || !std::isfinite(vhi * TIME_UNIT_CONVERSION)) {
+    PRINT_INPUT_ERROR("velocity_ramp endpoint velocities should be finite real numbers.");
+  }
+  if (
+    !is_valid_real(tokens[5], &clo) || !is_valid_real(tokens[6], &chi) || !std::isfinite(clo) ||
+    !std::isfinite(chi) || !std::isfinite(chi - clo) || chi <= clo) {
+    PRINT_INPUT_ERROR("velocity_ramp requires finite coordinates with chi > clo and finite width.");
+  }
+
+  const Group* selected_group = nullptr;
+  int group_label = -1;
+  int grouping_method = -1;
+  if (num_param == 10) {
+    if (tokens[7] != "group") {
+      PRINT_INPUT_ERROR("velocity_ramp optional arguments should start with group.");
+    }
+    if (
+      !is_valid_int(tokens[8], &grouping_method) || grouping_method < 0 ||
+      grouping_method >= static_cast<int>(group_.size())) {
+      PRINT_INPUT_ERROR("velocity_ramp grouping method is out of range.");
+    }
+    selected_group = &group_[grouping_method];
+    if (
+      !is_valid_int(tokens[9], &group_label) || group_label < 0 ||
+      group_label >= selected_group->number) {
+      PRINT_INPUT_ERROR("velocity_ramp group label is out of range.");
+    }
+  }
+
+  printf("Add a linear velocity ramp once.\n");
+  printf("    %s from %g to %g A/fs.\n", tokens[1].c_str(), vlo, vhi);
+  printf("    %s from %g to %g A.\n", tokens[4].c_str(), clo, chi);
+  if (selected_group != nullptr) {
+    printf("    for group %d in grouping method %d.\n", group_label, grouping_method);
+  } else {
+    printf("    for the whole system.\n");
+  }
+
+  velocity_.apply_ramp(
+    vdim,
+    vlo * TIME_UNIT_CONVERSION,
+    vhi * TIME_UNIT_CONVERSION,
+    dim,
+    clo,
+    chi,
+    selected_group,
+    group_label,
+    atom_);
 }
 
 void Run::parse_correct_velocity(
@@ -613,35 +491,36 @@ void Run::parse_correct_velocity(
   if (num_param != 2 && num_param != 3) {
     PRINT_INPUT_ERROR("correct_velocity should have 1 or 2 parameters.\n");
   }
-  if (!is_valid_int(tokens[1], &velocity.velocity_correction_interval)) {
+  if (!is_valid_int(tokens[1], &velocity_.velocity_correction_interval)) {
     PRINT_INPUT_ERROR("velocity correction interval should be an integer.\n");
   }
-  if (velocity.velocity_correction_interval < 10) {
+  if (velocity_.velocity_correction_interval < 10) {
     PRINT_INPUT_ERROR("velocity correction interval should >= 10.\n");
   }
 
-  printf("    every %d steps.\n", velocity.velocity_correction_interval);
+  printf("    every %d steps.\n", velocity_.velocity_correction_interval);
 
   if (num_param == 3) {
-    if (!is_valid_int(tokens[2], &velocity.velocity_correction_group_method)) {
+    if (!is_valid_int(tokens[2], &velocity_.velocity_correction_group_method)) {
       PRINT_INPUT_ERROR("velocity correction group method should be an integer.\n");
     }
-    if (velocity.velocity_correction_group_method < 0) {
+    if (velocity_.velocity_correction_group_method < 0) {
       PRINT_INPUT_ERROR("grouping method should >= 0.\n");
     }
-    if (velocity.velocity_correction_group_method >= group.size()) {
+    if (static_cast<size_t>(velocity_.velocity_correction_group_method) >= group.size()) {
       PRINT_INPUT_ERROR("grouping method should < maximum number of grouping methods.\n");
     }
   }
 
-  if (velocity.velocity_correction_group_method < 0) {
+  if (velocity_.velocity_correction_group_method < 0) {
     printf("    for the whole system.\n");
   } else {
     printf(
-      "    for individual groups in group method %d.\n", velocity.velocity_correction_group_method);
+      "    for individual groups in group method %d.\n",
+      velocity_.velocity_correction_group_method);
   }
 
-  velocity.do_velocity_correction = true;
+  velocity_.do_velocity_correction = true;
 }
 
 void Run::parse_time_step(const std::vector<std::string>& tokens)
@@ -650,19 +529,20 @@ void Run::parse_time_step(const std::vector<std::string>& tokens)
   if (num_param != 2 && num_param != 3) {
     PRINT_INPUT_ERROR("time_step should have 1 or 2 parameters.\n");
   }
-  if (!is_valid_real(tokens[1], &time_step)) {
+  if (!is_valid_real(tokens[1], &time_step_)) {
     PRINT_INPUT_ERROR("time_step should be a real number.\n");
   }
-  printf("Time step for this run is %g fs.\n", time_step);
-  time_step /= TIME_UNIT_CONVERSION;
+  printf("Time step for this run is %g fs.\n", time_step_);
+  time_step_ /= TIME_UNIT_CONVERSION;
+  max_distance_per_step_ = 0.0;
   if (num_param == 3) {
-    if (!is_valid_real(tokens[2], &max_distance_per_step)) {
+    if (!is_valid_real(tokens[2], &max_distance_per_step_)) {
       PRINT_INPUT_ERROR("max distance per step should be a real number.\n");
     }
-    if (max_distance_per_step <= 0.0) {
+    if (max_distance_per_step_ <= 0.0) {
       PRINT_INPUT_ERROR("max distance per step should > 0.\n");
     }
-    printf("    max distance per step = %g A.\n", max_distance_per_step);
+    printf("    max distance per step = %g A.\n", max_distance_per_step_);
   }
 }
 
@@ -679,14 +559,14 @@ void Run::parse_run(const std::vector<std::string>& tokens)
   if (number_of_steps <= 0) {
     PRINT_INPUT_ERROR("number of steps should be positive.\n");
   }
-  if (!integrate.has_ensemble()) {
+  if (!integrate_.has_ensemble()) {
     PRINT_INPUT_ERROR("An ensemble must be specified before each run.");
   }
   printf("Run %d steps.\n", number_of_steps);
 
   // set target temperature for temperature-dependent NEP
-  force.set_temperature_range(
-    integrate.get_temperature1(), integrate.get_temperature2(), number_of_steps);
+  force_.set_temperature_range(
+    integrate_.get_temperature1(), integrate_.get_temperature2(), number_of_steps);
 
   // In MDI mode the driver controls stepping, so record the requested run
   // length but do not execute the run here.
@@ -732,6 +612,10 @@ void Run::parse_change_box(const std::vector<std::string>& tokens)
     PRINT_INPUT_ERROR("change_box can only have 1 or 3 or 6 parameters\n.");
   }
 
+  if (atom_.number_of_beads > 0) {
+    PRINT_INPUT_ERROR("change_box is not supported while PIMD bead coordinates exist.");
+  }
+
   double deformation_matrix[3][3] = {0.0};
 
   if (!is_valid_real(tokens[1], &deformation_matrix[0][0])) {
@@ -769,11 +653,23 @@ void Run::parse_change_box(const std::vector<std::string>& tokens)
   printf("    in zz by %g A.\n", deformation_matrix[2][2]);
   printf("    in yz and zy by strain %g.\n", deformation_matrix[1][2]);
   printf("    in xz and zx by strain %g.\n", deformation_matrix[0][2]);
-  printf("    in xy and yz by strain %g.\n", deformation_matrix[0][1]);
+  printf("    in xy and yx by strain %g.\n", deformation_matrix[0][1]);
 
   for (int d = 0; d < 3; ++d) {
-    deformation_matrix[d][d] =
-      (box.cpu_h[d * 3 + d] + deformation_matrix[d][d]) / box.cpu_h[d * 3 + d];
+    const double delta = deformation_matrix[d][d];
+    const double diagonal = box_.cpu_h[d * 3 + d];
+    if (delta == 0.0) {
+      deformation_matrix[d][d] = 1.0;
+    } else {
+      if (diagonal == 0.0) {
+        PRINT_INPUT_ERROR(
+          "change_box cannot apply a nonzero increment to a zero diagonal box component.");
+      }
+      deformation_matrix[d][d] = (diagonal + delta) / diagonal;
+      if (!std::isfinite(deformation_matrix[d][d])) {
+        PRINT_INPUT_ERROR("change_box deformation matrix must be finite.");
+      }
+    }
   }
 
   printf("    Deformation matrix =\n");
@@ -789,28 +685,34 @@ void Run::parse_change_box(const std::vector<std::string>& tokens)
   for (int d1 = 0; d1 < 3; ++d1) {
     printf("        ");
     for (int d2 = 0; d2 < 3; ++d2) {
-      printf("%g ", box.cpu_h[d1 * 3 + d2]);
+      printf("%g ", box_.cpu_h[d1 * 3 + d2]);
     }
     printf("\n");
   }
 
-  double h_old[9];
-  for (int i = 0; i < 9; ++i) {
-    h_old[i] = box.cpu_h[i];
-  }
-
+  Box new_box = box_;
   for (int r = 0; r < 3; ++r) {
     for (int c = 0; c < 3; ++c) {
       double tmp = 0.0;
       for (int k = 0; k < 3; ++k) {
-        tmp += deformation_matrix[r][k] * h_old[k * 3 + c];
+        tmp += deformation_matrix[r][k] * box_.cpu_h[k * 3 + c];
       }
-      box.cpu_h[r * 3 + c] = tmp;
+      new_box.cpu_h[r * 3 + c] = tmp;
     }
   }
-  box.get_inverse();
+  const double volume = new_box.get_volume();
+  if (!std::isfinite(volume) || volume == 0.0) {
+    PRINT_INPUT_ERROR("change_box cell volume must be finite and nonzero.");
+  }
+  new_box.get_inverse();
+  for (int n = 9; n < 18; ++n) {
+    if (!std::isfinite(new_box.cpu_h[n])) {
+      PRINT_INPUT_ERROR("change_box inverse cell matrix must be finite.");
+    }
+  }
+  box_ = new_box;
 
-  const int number_of_atoms = atom.position_per_atom.size() / 3;
+  const int number_of_atoms = atom_.number_of_atoms;
   gpu_deform_atom<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
     number_of_atoms,
     deformation_matrix[0][0],
@@ -822,17 +724,206 @@ void Run::parse_change_box(const std::vector<std::string>& tokens)
     deformation_matrix[2][0],
     deformation_matrix[2][1],
     deformation_matrix[2][2],
-    atom.position_per_atom.data(),
-    atom.position_per_atom.data() + number_of_atoms,
-    atom.position_per_atom.data() + number_of_atoms * 2);
+    atom_.position_per_atom.data(),
+    atom_.position_per_atom.data() + number_of_atoms,
+    atom_.position_per_atom.data() + number_of_atoms * 2);
   GPU_CHECK_KERNEL
 
   printf("    Changed box h = [a, b, c] is\n");
   for (int d1 = 0; d1 < 3; ++d1) {
     printf("        ");
     for (int d2 = 0; d2 < 3; ++d2) {
-      printf("%g ", box.cpu_h[d1 * 3 + d2]);
+      printf("%g ", box_.cpu_h[d1 * 3 + d2]);
     }
     printf("\n");
   }
+}
+
+// -----------------------------------------------------------------------------
+// MDI helper implementations
+// -----------------------------------------------------------------------------
+
+int Run::mdi_get_natoms() { return atom_.number_of_atoms; }
+
+void Run::mdi_get_positions(std::vector<double>& out_positions)
+{
+  const int N = atom_.number_of_atoms;
+  out_positions.resize(N * 3);
+  atom_.position_per_atom.copy_to_host(out_positions.data());
+}
+
+void Run::mdi_set_positions(const double* positions)
+{
+  const int N = atom_.number_of_atoms;
+  atom_.position_per_atom.copy_from_host(positions, (size_t)(N * 3));
+  atom_.update_unwrapped_position(box_);
+}
+
+void Run::mdi_compute_forces()
+{
+  compute_force();
+}
+
+void Run::mdi_get_forces(std::vector<double>& out_forces)
+{
+  const int N = atom_.number_of_atoms;
+  out_forces.resize(N * 3);
+  atom_.force_per_atom.copy_to_host(out_forces.data());
+}
+
+void Run::mdi_get_potential(std::vector<double>& out_potential)
+{
+  const int N = atom_.number_of_atoms;
+  out_potential.resize(N);
+  atom_.potential_per_atom.copy_to_host(out_potential.data());
+}
+
+void Run::mdi_set_forces(const double* forces)
+{
+  // Set external forces from a QM code (e.g. VASP) into GPUMD.
+  const int N = atom_.number_of_atoms;
+  atom_.force_per_atom.copy_from_host(forces, (size_t)(N * 3));
+  // mark that external forces should be used for the next integrate step
+  external_forces_pending_ = true;
+  printf("[MDI] Forces set from external QM calculation (external_forces_pending=1)\n");
+}
+
+void Run::mdi_set_energy(double energy)
+{
+  external_total_energy_ = energy;
+  external_energy_pending_ = true;
+}
+
+void Run::mdi_set_stress(const double* stress_3x3)
+{
+  for (int i = 0; i < 9; ++i) {
+    external_stress_[i] = stress_3x3[i];
+  }
+  external_stress_pending_ = true;
+}
+
+void Run::mdi_initialize_for_mdi()
+{
+  // Prepare the integrator/measure actions for single-step operation. This
+  // mirrors the setup done at the beginning of perform_a_run().
+  const int requested_steps = (mdi_number_of_steps_ > 0) ? mdi_number_of_steps_ : 1;
+  const bool adaptive_time_step = max_distance_per_step_ > 0.0;
+  const auto type = integrate_.get_type();
+  if (
+    adaptive_time_step && (type == EnsembleType::MTTK || type == EnsembleType::NPT_QTB ||
+                           type == EnsembleType::NPHUG || type == EnsembleType::MSST)) {
+    PRINT_INPUT_ERROR("Adaptive time stepping is not supported by MTTK, NPT-QTB, NPHug, or MSST.");
+  }
+  integrate_.initialize(time_step_, atom_, box_, group_);
+  measure_.pre_run(
+    requested_steps, time_step_, adaptive_time_step, integrate_, group_, atom_, box_, force_);
+  compute_force();
+  atom_.update_unwrapped_position(box_);
+  measure_.setup_force(time_step_, integrate_, group_, atom_, box_, force_);
+  mdi_step_counter_ = 0;
+  mdi_initial_time_step_ = time_step_;
+}
+
+void Run::mdi_finalize_for_mdi()
+{
+  // Mirror the teardown done at the end of perform_a_run().
+  const int requested_steps = (mdi_number_of_steps_ > 0) ? mdi_number_of_steps_ : 1;
+  measure_.post_run(requested_steps, time_step_, integrate_, atom_, box_);
+  integrate_.finalize(atom_, box_);
+  velocity_.finalize();
+  max_distance_per_step_ = 0.0;
+}
+
+void Run::mdi_step_one()
+{
+  // Perform a single integration step similar to one iteration of
+  // perform_a_run(), so that dump_* / compute_* keywords keep working in MDI
+  // mode. When forces were supplied by the driver (mdi_set_forces), the
+  // internal potential is skipped for that step.
+  //
+  // The MDI driver controls how many steps are taken, so we advance the step
+  // counter monotonically (proper thermostat-chain indexing and a one-time
+  // first-step initialization) and keep the temperature-ramp denominator at
+  // the requested run length; once the driver goes past it, the denominator
+  // tracks the step so the ratio saturates at 1 instead of growing unbounded.
+  const int requested_steps = (mdi_number_of_steps_ > 0) ? mdi_number_of_steps_ : 1;
+  const int ramp_steps =
+    (mdi_step_counter_ < requested_steps) ? requested_steps : mdi_step_counter_ + 1;
+
+  velocity_.correct_velocity(mdi_step_counter_, group_, atom_);
+
+  calculate_time_step(
+    max_distance_per_step_, atom_.velocity_per_atom, mdi_initial_time_step_, time_step_);
+  global_time_ += time_step_;
+
+  integrate_.compute1(time_step_, mdi_step_counter_, ramp_steps, group_, box_, atom_, thermo_);
+  measure_.post_integrate1(mdi_step_counter_, time_step_, integrate_, group_, atom_, box_, force_);
+
+  force_.advance_temperature();
+
+  measure_.pre_force(
+    requested_steps, mdi_step_counter_, time_step_, integrate_, group_, atom_, box_, force_);
+  if (!external_forces_pending_) {
+    compute_force();
+  } else {
+    printf("[MDI] Using external forces for integration\n");
+  }
+
+  // Apply optional external energy/stress so GPUMD thermo/dump outputs remain consistent.
+  if (external_energy_pending_) {
+    const int N = atom_.number_of_atoms;
+    std::vector<double> potential_per_atom(N, external_total_energy_ / std::max(1, N));
+    atom_.potential_per_atom.copy_from_host(potential_per_atom.data(), N);
+    external_energy_pending_ = false;
+  }
+  if (external_stress_pending_) {
+    const int N = atom_.number_of_atoms;
+    std::vector<double> virial_per_atom(N * 9, 0.0);
+    const double volume = box_.get_volume();
+    const double per_atom = 1.0 / std::max(1, N);
+    // GPUMD uses virial convention with stress = -virial / V.
+    const double W_xx = -external_stress_[0] * volume * per_atom;
+    const double W_yy = -external_stress_[4] * volume * per_atom;
+    const double W_zz = -external_stress_[8] * volume * per_atom;
+    const double W_xy = -external_stress_[1] * volume * per_atom;
+    const double W_xz = -external_stress_[2] * volume * per_atom;
+    const double W_yz = -external_stress_[5] * volume * per_atom;
+    for (int i = 0; i < N; ++i) {
+      virial_per_atom[i] = W_xx;
+      virial_per_atom[N + i] = W_yy;
+      virial_per_atom[2 * N + i] = W_zz;
+      virial_per_atom[3 * N + i] = W_xy;
+      virial_per_atom[4 * N + i] = W_xz;
+      virial_per_atom[5 * N + i] = W_yz;
+      // keep full tensor symmetric for dump formats that use 9 components
+      virial_per_atom[6 * N + i] = W_xy;
+      virial_per_atom[7 * N + i] = W_xz;
+      virial_per_atom[8 * N + i] = W_yz;
+    }
+    atom_.virial_per_atom.copy_from_host(virial_per_atom.data(), N * 9);
+    external_stress_pending_ = false;
+  }
+
+  atom_.update_unwrapped_position(box_);
+  measure_.post_force(mdi_step_counter_, time_step_, integrate_, group_, atom_, box_, force_);
+
+  integrate_.compute2(
+    time_step_, mdi_step_counter_, ramp_steps, group_, box_, atom_, thermo_, force_);
+  atom_.update_unwrapped_position(box_);
+
+  // Keep measure behavior consistent with normal runs (important for dump_* outputs).
+  measure_.end_of_step(
+    requested_steps,
+    mdi_step_counter_,
+    global_time_,
+    integrate_,
+    group_,
+    atom_,
+    box_,
+    thermo_,
+    force_);
+
+  mdi_step_counter_++;
+  // clear external forces flag after integration
+  external_forces_pending_ = false;
 }
